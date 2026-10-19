@@ -80,6 +80,21 @@ def init_db() -> None:
                 error     TEXT    NOT NULL DEFAULT '',
                 updated_at TEXT   NOT NULL DEFAULT ''
             );
+
+            CREATE TABLE IF NOT EXISTS subsonic_stars (
+                user       TEXT NOT NULL DEFAULT '',
+                item_id    TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                PRIMARY KEY (user, item_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS subsonic_play_queue (
+                user       TEXT PRIMARY KEY,
+                track_ids  TEXT NOT NULL DEFAULT '',
+                current_id TEXT NOT NULL DEFAULT '',
+                position   INTEGER NOT NULL DEFAULT 0,
+                updated_at TEXT NOT NULL DEFAULT ''
+            );
         """)
 
         # Schema version check
@@ -113,6 +128,7 @@ search_tracks = track.search
 get_track = track.get
 delete_track = track.delete
 delete_tracks = track.delete_many
+delete_track_with_cloud = track.delete_with_cloud
 update_track_metadata = track.update_metadata
 find_duplicates = track.duplicates
 scan_library = track.scan_library

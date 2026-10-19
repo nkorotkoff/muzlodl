@@ -42,6 +42,23 @@ def _load_secret_key() -> str:
     return key
 
 
+def rewrite_spa_html(text: str, prefix: str) -> str:
+    """Make a built index.html work under a sub-path.
+
+    The SPA build emits absolute "/assets/..." paths, and <base href> does
+    NOT affect absolute URLs — mounted under /music the browser would
+    request /assets/... at the host root and get a 404.
+    """
+    if not prefix:
+        return text
+    text = text.replace('src="/assets/', f'src="{prefix}/assets/')
+    text = text.replace('href="/assets/', f'href="{prefix}/assets/')
+    text = text.replace('href="/favicon.svg"', f'href="{prefix}/favicon.svg"')
+    if "<base " not in text:
+        text = text.replace("<head>", f'<head>\n    <base href="{prefix}/">', 1)
+    return text
+
+
 def create_app() -> Flask:
     prefix = os.environ.get("APP_PREFIX", "").rstrip("/")
     app = Flask(__name__, static_folder=str(STATIC), static_url_path=f"{prefix}/static")
@@ -75,6 +92,11 @@ def create_app() -> Flask:
     def _check_auth():
         path = _strip_prefix(request.path)
         if path.startswith("/static/") or path.startswith("/assets/"):
+            return None
+        # Subsonic clients authenticate per request (u/p or u/t+s) and
+        # never carry a browser session or CSRF token — the blueprint
+        # validates its own credentials.
+        if path.startswith("/rest/"):
             return None
         # CSRF: every state-changing request must carry a token matching
         # the csrf_token cookie (double-submit). Login/setup are included —
@@ -177,6 +199,15 @@ def create_app() -> Flask:
                 text = text.replace("<head>", f'<head>\n    <base href="{p}/">', 1)
         return flask.Response(text, mimetype="text/html")
 
+    def _serve_spa_index():
+        """Serve dist/index.html with prefix-aware asset URLs."""
+        return flask.Response(
+            rewrite_spa_html(
+                (STATIC_DIST / "index.html").read_text(encoding="utf-8"), p
+            ),
+            mimetype="text/html",
+        )
+
     # ---- App pages ---- Svelte SPA (hash router) ----
     @app.route("/")
     @app.route(f"{p}/")
@@ -190,20 +221,14 @@ def create_app() -> Flask:
     @app.route(f"{p}/stats")
     def spa_index():
         # dist/index.html expects hash router (#/import); direct /import also serves SPA
-        text = (STATIC_DIST / "index.html").read_text(encoding="utf-8")
-        if p and "<base " not in text:
-            text = text.replace("<head>", f'<head>\n    <base href="{p}/">', 1)
-        return flask.Response(text, mimetype="text/html")
+        return _serve_spa_index()
 
     @app.route("/app")
     @app.route("/app/<path:path>")
     @app.route(f"{p}/app")
     @app.route(f"{p}/app/<path:path>")
     def spa_app(path=""):
-        text = (STATIC_DIST / "index.html").read_text(encoding="utf-8")
-        if p and "<base " not in text:
-            text = text.replace("<head>", f'<head>\n    <base href="{p}/">', 1)
-        return flask.Response(text, mimetype="text/html")
+        return _serve_spa_index()
 
     @app.route("/assets/<path:path>")
     @app.route(f"{p}/assets/<path:path>")
@@ -217,6 +242,7 @@ def create_app() -> Flask:
     from .routes_settings import bp as settings_bp
     from .routes_cloud import bp as cloud_bp
     from .routes_stats import bp as stats_bp
+    from .routes_subsonic import bp as subsonic_bp
 
     app.register_blueprint(library_bp, url_prefix=p or None)
     app.register_blueprint(download_bp, url_prefix=p or None)
@@ -224,6 +250,7 @@ def create_app() -> Flask:
     app.register_blueprint(settings_bp, url_prefix=p or None)
     app.register_blueprint(cloud_bp, url_prefix=p or None)
     app.register_blueprint(stats_bp, url_prefix=p or None)
+    app.register_blueprint(subsonic_bp, url_prefix=p or None)
 
     # Auto-index existing files and log on first run
     auto_scan()

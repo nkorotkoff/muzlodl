@@ -2,6 +2,7 @@
 import sys
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
@@ -136,6 +137,40 @@ class TestPipelineFallback(unittest.TestCase):
             _stub_duration(pipe)
             pipe.process([{"artist": "A", "title": "T"}])
             self.assertEqual(captured["album"], "Found Album")
+
+
+class TestGetDurationDispatch(unittest.TestCase):
+    """_get_duration must dispatch on file content, not on suffix.
+
+    Downloads land with a .opus suffix but are often really MP3
+    (direct hosts) or Opus (yt-dlp). Parsing an Ogg/Opus container
+    with the MP3 parser misreads the length, which let 30s previews
+    through the duration gate with a 300s+ reading.
+    """
+
+    def _write(self, d, name, head: bytes):
+        p = Path(d) / name
+        p.write_bytes(head + b"\x00" * 64)
+        return p
+
+    def test_short_file_returns_zero(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self._write(d, "track.opus", b"ID")
+            self.assertEqual(Pipeline._get_duration(p), 0.0)
+
+    def test_opus_content_not_parsed_as_mp3(self):
+        from mutagen import mp3 as _mp3mod
+        calls = []
+
+        def spy(*a, **k):
+            calls.append(1)
+            raise Exception("must not parse Ogg as MP3")
+
+        with tempfile.TemporaryDirectory() as d:
+            p = self._write(d, "track.opus", b"OggS\x00\x02\x00\x00")
+            with unittest.mock.patch.object(_mp3mod, "MP3", side_effect=spy):
+                Pipeline._get_duration(p)
+            self.assertEqual(calls, [])
 
 
 if __name__ == "__main__":

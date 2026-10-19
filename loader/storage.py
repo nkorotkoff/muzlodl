@@ -554,6 +554,10 @@ class TelegramStorage(CloudStorage):
                     log.error(f"  telegram upload failed after {retries+1} attempts: {e}")
         return False
 
+    def delete_single(self, artist: str, album: str, title: str) -> bool:
+        """Delete one track's message from the channel + registry entry."""
+        return bool(self.client.delete(self._identity(artist, album, title)))
+
 
 def _flood_wait(error_text: str) -> Optional[int]:
     """Parse 'retry after N' from a 429 flood-control error."""

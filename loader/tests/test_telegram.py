@@ -91,7 +91,8 @@ class TestTelegramClient(unittest.TestCase):
             f = Path(d) / "t.opus"
             f.write_bytes(b"y" * 8)
             with patch.object(c.session, "post",
-                              return_value=_ok({"audio": {"file_id": "FID"}})), \
+                               return_value=_ok({"audio": {"file_id": "FID"},
+                                                 "message_id": 42})), \
                  patch("loader.telegram._save_registry"), \
                  patch("loader.telegram.time.sleep"), \
                  patch("mutagen.File", return_value=None):
@@ -101,6 +102,7 @@ class TestTelegramClient(unittest.TestCase):
                 self.assertIn("Artist", kw["data"]["performer"])
                 self.assertIn("duration", kw["data"])
                 self.assertEqual(c.registry["Artist/Album/t"]["file_id"], "FID")
+                self.assertEqual(c.registry["Artist/Album/t"]["message_id"], 42)
 
 
 class TestTelegramStorage(unittest.TestCase):
@@ -141,6 +143,56 @@ class TestTelegramStorage(unittest.TestCase):
     def test_flood_wait_parses(self):
         self.assertEqual(_flood_wait("Too Many Requests: retry after 35"), 35)
         self.assertIsNone(_flood_wait("Unauthorized"))
+
+
+class TestTelegramDelete(unittest.TestCase):
+    def test_delete_unknown_identity_returns_true(self):
+        c = TelegramClient("123:abc", "-1001")
+        c._registry = {}
+        self.assertTrue(c.delete("Nobody/Nothing/x"))
+
+    def test_delete_no_message_id_forgets_only(self):
+        c = TelegramClient("123:abc", "-1001")
+        c._registry = {"A/B/t": {"file_id": "FID", "size": 8}}
+        with patch.object(c.session, "post") as post, \
+             patch("loader.telegram._save_registry"), \
+             patch("loader.telegram.time.sleep"):
+            self.assertTrue(c.delete("A/B/t"))
+            post.assert_not_called()
+        self.assertNotIn("A/B/t", c.registry)
+
+    def test_delete_removes_message_by_id(self):
+        c = TelegramClient("123:abc", "-1001")
+        c._registry = {"A/B/t": {"file_id": "FID", "message_id": 42, "size": 8}}
+        calls = []
+
+        def fake_call(method, **kw):
+            calls.append((method, kw.get("data", {})))
+            return True
+        with patch.object(c, "_call", side_effect=fake_call), \
+             patch("loader.telegram._save_registry"), \
+             patch("loader.telegram.time.sleep"):
+            self.assertTrue(c.delete("A/B/t"))
+        self.assertEqual(calls, [("deleteMessage",
+                                  {"chat_id": "-1001", "message_id": 42})])
+        self.assertNotIn("A/B/t", c.registry)
+
+    def test_delete_failure_forgets_but_returns_false(self):
+        c = TelegramClient("123:abc", "-1001")
+        c._registry = {"A/B/t": {"file_id": "FID", "message_id": 42, "size": 8}}
+        with patch.object(c, "_call",
+                           side_effect=TelegramError("old message")), \
+             patch("loader.telegram._save_registry"), \
+             patch("loader.telegram.time.sleep"):
+            self.assertFalse(c.delete("A/B/t"))
+        self.assertNotIn("A/B/t", c.registry)
+
+    def test_storage_delete_single_uses_identity(self):
+        s = make_storage(CloudConfig(backend="telegram", login="-1001",
+                                     password="123:abc"))
+        with patch.object(s.client, "delete", return_value=True) as d:
+            self.assertTrue(s.delete_single("A", "B", "t"))
+            d.assert_called_once_with("A/B/t")
 
 
 if __name__ == "__main__":

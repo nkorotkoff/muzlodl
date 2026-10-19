@@ -130,6 +130,40 @@ def delete(track_id: int) -> bool:
     return delete_many([track_id]) > 0
 
 
+def delete_with_cloud(track_id: int) -> tuple[bool, str]:
+    """Delete one track locally + its Telegram message (if telegram backend).
+
+    Returns (deleted, cloud_note): deleted mirrors delete(); cloud_note is
+    "" when nothing cloud-side was needed, "deleted" when the remote
+    message was removed, or "kept:<reason>" when the local delete
+    succeeded but the remote one didn't (registry entry is cleared
+    anyway, so a future re-download re-uploads cleanly).
+    """
+    track = get(track_id)
+    if not track:
+        return False, ""
+    note = ""
+    try:
+        from ...credentials import load_cloud
+        from ...storage import make_storage
+        config = load_cloud()
+        if config and config.backend == "telegram":
+            storage = make_storage(config)
+            artist = track.get("artist") or ""
+            album = track.get("album") or ""
+            stem = (track.get("file_path") or "").rsplit("/", 1)[-1]
+            title = stem[: -len(".opus")] if stem.endswith(".opus") else stem
+            if not title or title == stem:
+                title = track.get("title") or ""
+                if artist and title.startswith(artist + " - "):
+                    title = title[len(artist) + 3:]
+            ok = storage.delete_single(artist, album, title)
+            note = "deleted" if ok else "kept:telegram-delete-failed"
+    except Exception as e:
+        note = f"kept:{e}"[:120]
+    return delete(track_id), note
+
+
 def delete_many(track_ids: list[int]) -> int:
     """Delete multiple tracks and their files. Returns number removed."""
     removed = 0

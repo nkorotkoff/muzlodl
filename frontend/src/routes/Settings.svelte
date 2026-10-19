@@ -2,7 +2,7 @@
 
   import { t, langStore, setLangStore } from '../lib/i18n.js';
   $: _lang = $langStore;
-  import { api } from '../lib/api.js';
+  import { api, BASE } from '../lib/api.js';
   import { onMount } from 'svelte';
   let tab='general'; let saveText=''; let saveTimer=null;
   let s={ admin_username:'', acoustid_api_key:'', acoustid_verify:false, acoustid_min_score:'0.5', quality:'128', parallel:'4', max_path_len:'0', enrich:'true' };
@@ -12,6 +12,9 @@
   let doctor=[]; let doctorLoading=false;
   let reencodeBitrate='128'; let reencodeProgress='';
   let syncMode='manual';
+  let sub={ username:'', password:'', password_set:false };
+  let subMsg='';
+  const origin = typeof window !== 'undefined' ? window.location.origin + BASE : '';
   let maintMsg='';
   function switchTab(n){ tab=n; try{localStorage.setItem('settings-tab', n);}catch(e){} }
   function scheduleSave(){
@@ -34,6 +37,14 @@
       try{ sources = JSON.parse(d.sources||'[]'); if(!Array.isArray(sources)) sources=[]; }catch(e){ sources=[]; }
     }catch(e){}
     try{ const c=await api('/api/cloud/status'); cloudStatus = c.configured ? `${c.backend} ${c.reachable?'✅':''} /${c.root||'music'}` : t('settings.cloudNotConfigured'); if(c.configured){ cloud.backend=c.backend; cloud.login=c.login||''; cloud.root=c.root||'music'; cloud.password=''; } if(c.sync_mode) syncMode=c.sync_mode; }catch(e){ cloudStatus=''; }
+    try{ const sc=await api('/api/subsonic/config'); sub.username=sc.username||''; sub.password_set=!!sc.password_set; sub.password=''; }catch(e){}
+  }
+  async function saveSubsonic(){
+    subMsg='';
+    try{
+      await api('/api/subsonic/config', {method:'POST', body: JSON.stringify({username: sub.username, password: sub.password})});
+      subMsg='✅ '+t('common.configured'); sub.password=''; load();
+    }catch(e){ subMsg='❌ '+(e.message||'error'); }
   }
   async function runDoctor(){
     doctorLoading=true; doctor=[];
@@ -67,6 +78,7 @@
       <button role="tab" class:tab-active={tab==='sources'} on:click={()=>switchTab('sources')}>{t('settings.tab.sources')}</button>
       <button role="tab" class:tab-active={tab==='audio'} on:click={()=>switchTab('audio')}>{t('settings.tab.audio')}</button>
       <button role="tab" class:tab-active={tab==='cloud'} on:click={()=>switchTab('cloud')}>{t('settings.tab.cloud')}</button>
+      <button role="tab" class:tab-active={tab==='subsonic'} on:click={()=>switchTab('subsonic')}>{t('settings.tab.subsonic')}</button>
       <button role="tab" class:tab-active={tab==='system'} on:click={()=>switchTab('system')}>{t('settings.tab.system')}</button>
     </nav>
     <div class="settings-panels">
@@ -125,6 +137,15 @@
             <p class="hint">{t('settings.syncHint')}</p>
           </div>
           <button on:click={uploadCloud} class="btn-primary" style="margin-top:.75rem">{t('settings.uploadLibrary')}</button>
+        </div></section>
+      {:else if tab==='subsonic'}
+        <section class="settings-panel"><div class="card"><h3>{t('settings.subsonic')}</h3>
+          <p class="hint">{t('settings.subsonicHint')}</p>
+          <p class="hint">{t('settings.subsonicUrl')}: <code>{origin}/rest</code></p>
+          <label>{t('settings.subsonicUser')} <input type="text" bind:value={sub.username}></label>
+          <label>{t('settings.subsonicPass')} <input type="password" placeholder={sub.password_set ? t('settings.subsonicPassSet') : ''} bind:value={sub.password}></label>
+          <div class="btn-row"><button on:click={saveSubsonic}>{t('settings.saveTest')}</button></div>
+          {#if subMsg}<p class="hint">{subMsg}</p>{/if}
         </div></section>
       {:else}
         <section class="settings-panel">

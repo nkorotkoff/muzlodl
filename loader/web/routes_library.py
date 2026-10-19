@@ -89,8 +89,8 @@ def api_track(track_id: int):
 
 @bp.route("/api/library/<int:track_id>", methods=["DELETE"])
 def api_delete_track(track_id: int):
-    ok = db.delete_track(track_id)
-    return jsonify({"ok": ok})
+    ok, cloud = db.delete_track_with_cloud(track_id)
+    return jsonify({"ok": ok, "cloud": cloud})
 
 
 @bp.route("/api/library/batch-delete", methods=["POST"])

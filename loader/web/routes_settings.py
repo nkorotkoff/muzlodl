@@ -16,8 +16,10 @@ bp = Blueprint("settings", __name__)
 @bp.route("/api/settings")
 def api_get_settings():
     settings = db.get_all_settings()
-    # Never expose the password hash; username is the account identity.
+    # Never expose secrets: the admin password hash and the Subsonic
+    # password (stored plaintext so token auth can be verified).
     settings.pop("password", None)
+    settings.pop("subsonic_password", None)
     settings["admin_username"] = auth.admin_username()
     return jsonify(settings)
 
@@ -30,6 +32,10 @@ def api_set_settings():
     # Password is managed separately: non-empty means "change it", and it is
     # stored hashed. Username is a distinct setting.
     pwd = data.pop("password", "")
+    # Subsonic credentials are likewise managed by their own endpoint —
+    # never let a bulk settings write clobber them.
+    data.pop("subsonic_password", None)
+    data.pop("subsonic_username", None)
     if pwd:
         if len(pwd) < auth.MIN_PASSWORD_LEN:
             return jsonify({"error": f"password must be at least {auth.MIN_PASSWORD_LEN} chars"}), 400

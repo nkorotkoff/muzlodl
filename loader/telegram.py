@@ -202,9 +202,39 @@ class TelegramClient:
         audio = result.get("audio") or {}
         self.registry[caption_path] = {
             "file_id": audio.get("file_id", ""),
+            "message_id": result.get("message_id", 0),
             "size": size,
         }
         self._registry_save()
+        time.sleep(SEND_DELAY)
+        return True
+
+    # ---- delete ----
+    def delete(self, caption_path: str) -> bool:
+        """Delete an uploaded message and drop its registry entry.
+
+        Uses the message_id stored at upload time (Bot API deleteMessage
+        needs chat_id + message_id; file_id can't be resolved back).
+        Entries uploaded before message ids were stored, and messages
+        older than 48h (bot limit), can't be removed via the API — the
+        registry entry is still cleared so a re-upload replaces them.
+        Returns True when the remote message is gone (or was never there).
+        """
+        entry = self.registry.get(caption_path)
+        if entry is None:
+            return True
+        message_id = entry.get("message_id", 0) if isinstance(entry, dict) else 0
+        if message_id:
+            try:
+                self._call(
+                    "deleteMessage",
+                    data={"chat_id": self.chat_id, "message_id": message_id},
+                )
+            except TelegramError as e:
+                log.warning("  delete %s: %s", caption_path, e)
+                self.forget(caption_path)
+                return False
+        self.forget(caption_path)
         time.sleep(SEND_DELAY)
         return True
 

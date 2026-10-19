@@ -880,12 +880,27 @@ class Pipeline:
 
     @staticmethod
     def _get_duration(path: Path) -> float:
-        """Read duration from a file. Works for MP3, M4A, MP4, etc."""
+        """Read duration from a file. Works for MP3, Opus, M4A, FLAC, etc.
+
+        Checks the file's magic bytes first: files are downloaded with a
+        .opus suffix but often are really MP3 (from direct hosts) or Opus
+        (from yt-dlp). Parsing an Opus container with the MP3 parser
+        misreads the length, so dispatch on content, not on suffix.
+        """
         try:
-            from mutagen.mp3 import MP3
-            return MP3(str(path)).info.length
-        except Exception:
-            pass
+            with open(path, "rb") as f:
+                head = f.read(16)
+        except OSError:
+            return 0.0
+        is_mp3 = len(head) >= 3 and (
+            head[:3] == b"ID3" or (head[0] == 0xFF and (head[1] & 0xE0) == 0xE0)
+        )
+        if is_mp3:
+            try:
+                from mutagen.mp3 import MP3
+                return MP3(str(path)).info.length
+            except Exception:
+                pass
         try:
             import mutagen
             f = mutagen.File(str(path))
