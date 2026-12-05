@@ -5,6 +5,7 @@ import json
 import logging
 import tempfile
 import threading
+import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
@@ -20,6 +21,18 @@ from .core import (
 log = logging.getLogger(__name__)
 
 bp = Blueprint("search", __name__)
+
+#: Hard cap for the whole cross-source search. Sources are queried in
+#: parallel; whatever has not answered by then is dropped and the user
+#: gets partial results instead of staring at a spinner. Fast sources
+#: answer in 1-3s; archive.org either fits in ~1s or stalls, so 4s keeps
+#: the UI snappy without dropping healthy results.
+SEARCH_DEADLINE = 4.0
+#: Repeat searches for the same query are served from here (UI typing).
+SEARCH_CACHE_TTL = 60.0
+
+_search_cache: dict[tuple, tuple[float, dict]] = {}
+_search_cache_lock = threading.Lock()
 
 
 def _prefixed(*parts: str) -> str:
@@ -62,6 +75,13 @@ def api_search():
         except (json.JSONDecodeError, TypeError):
             pass
 
+    cache_key = (q, artist, title, album, tuple(cfg.enabled_sources))
+    now = time.time()
+    with _search_cache_lock:
+        hit = _search_cache.get(cache_key)
+        if hit and now - hit[0] < SEARCH_CACHE_TTL:
+            return jsonify(hit[1])
+
     sources = default_sources(cfg)
     results = []
 
@@ -75,8 +95,6 @@ def api_search():
                 score = info.match_score or 0.0
                 if score < 0.3:
                     continue
-                # sleymp3 keeps its playable URL in extra.audio_data and
-                # needs a server-side vkparser resolve for preview/play.
                 # raw_* in extra are the site's canonical names (without
                 # score heuristics truncation).
                 extra = getattr(info, "extra", None) or {}
@@ -98,22 +116,37 @@ def api_search():
             log.debug("search error on %s: %s", src.name, e)
         return out
 
-    # Parallelize across 7 sources: was sequential ~8s (youtube 1.2s +
-    # soundcloud 2.6s + mp3party 1.1s + archiveorg 2.8s), now bounded by
-    # the slowest one (~2.5s).
-    with ThreadPoolExecutor(max_workers=len(sources) or 1) as pool:
-        futs = {pool.submit(_search_one, s): s for s in sources}
-        for f in as_completed(futs):
+    # Sources in parallel, but never wait for the slowest one forever.
+    pool = ThreadPoolExecutor(max_workers=len(sources) or 1)
+    futs = {pool.submit(_search_one, s): s for s in sources}
+    answered = 0
+    try:
+        for f in as_completed(futs, timeout=SEARCH_DEADLINE):
             results.extend(f.result())
-    sources_searched = len(sources)
+            answered += 1
+    except TimeoutError:
+        log.info(
+            "search deadline %.1fs hit: %d/%d sources answered for %r",
+            SEARCH_DEADLINE, answered, len(sources), q,
+        )
+    finally:
+        # Do not block on stragglers; their threads finish on their own.
+        pool.shutdown(wait=False, cancel_futures=True)
+    sources_searched = answered
 
     results.sort(key=lambda r: r.get("match_score", 0), reverse=True)
-
-    return jsonify({
+    payload = {
         "results": results[:30],
         "sources_searched": sources_searched,
         "query": {"artist": artist, "title": title, "album": album},
-    })
+    }
+    with _search_cache_lock:
+        _search_cache[cache_key] = (now, payload)
+        # Bound the cache: UI typing can produce many distinct queries.
+        if len(_search_cache) > 200:
+            for key in sorted(_search_cache, key=lambda k: _search_cache[k][0])[:100]:
+                _search_cache.pop(key, None)
+    return jsonify(payload)
 
 
 @bp.route("/api/preview", methods=["POST"])
@@ -123,20 +156,6 @@ def api_preview_start():
     """
     data = request.get_json() or {}
     url = data.get("url", "") or ""
-    audio_data = (data.get("audio_data") or "").strip()
-    raw_title = (data.get("raw_title") or "").strip()
-    raw_artist = (data.get("raw_artist") or "").strip()
-    # sleymp3 search rows have url="" until vkparser resolves the id
-    if not url and audio_data:
-        try:
-            from ..sources.sleymp3 import Sleymp3Source
-            from ..sources.base import TrackInfo as _TI
-            _src = Sleymp3Source()
-            _ti = _TI(source="sleymp3", url="", artist=raw_artist, title=raw_title,
-                      album="", extra={"audio_data": audio_data, "raw_title": raw_title, "raw_artist": raw_artist})
-            url = _src._resolve_url(audio_data, _ti) or ""
-        except Exception as e:
-            log.debug("[preview] sleymp3 resolve %s: %s", audio_data, e)
     if not url:
         return jsonify({"error": "url required"}), 400
 
@@ -156,11 +175,10 @@ def api_preview_start():
     def _download():
         try:
             actual = Path(tmp_path)
-            # Direct MP3/opus links (sleymp3, mp3party, lightaudio, …) are
-            # already playable — just fetch them with requests. yt-dlp is
-            # only needed for youtube/soundcloud/etc.
+            # Direct audio links are already playable — just fetch them
+            # with requests. yt-dlp is only needed for youtube/soundcloud/etc.
             is_direct = url.startswith("http") and any(
-                k in url.lower() for k in (".mp3", ".opus", ".m4a", ".ogg", "storage.yandex.net", "dl2.mp3party", "get-mp3")
+                k in url.lower() for k in (".mp3", ".opus", ".m4a", ".ogg")
             )
             ok = False
             if is_direct:

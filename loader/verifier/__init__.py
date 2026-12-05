@@ -5,35 +5,74 @@ AcoustID/MusicBrainz database, so we can find tracks where the metadata
 matches but the sound is wrong (fan-uploads, covers, live versions,
 30-second previews, etc.).
 
-Requires:
-- libchromaprint.so.1 in ~/.local/bin/ (built from chromaprint 1.5.1)
-- PYTHONPATH includes our local python_startup dir (loads .so via ctypes)
-- An AcoustID API key (free, register at https://acoustid.org/new-application)
+Deliberately dependency-light: Chromaprint is called through ctypes and
+decoding goes through the ffmpeg binary. The previous implementation
+needed numpy plus the `acoustid` and `audioread` Python packages, which
+made the import fail on a minimal deployment — and the pipeline swallowed
+that ImportError, silently skipping verification entirely.
 """
 from __future__ import annotations
 
 import ctypes
+import ctypes.util
 import os
+import shutil
+import subprocess
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
-import numpy as np
-
 _LIB = None
+
+#: Where distro packages and manual builds put libchromaprint.
+_LIB_CANDIDATES = (
+    "libchromaprint.so.1",
+    "libchromaprint.so",
+    os.path.expanduser("~/.local/bin/libchromaprint.so.1"),
+    "/usr/lib/x86_64-linux-gnu/libchromaprint.so.1",
+    "/usr/lib/libchromaprint.so.1",
+    "/usr/local/lib/libchromaprint.so.1",
+)
+
+ACOUSTID_LOOKUP = "https://api.acoustid.org/v2/lookup"
 
 
 def _load_lib():
     global _LIB
     if _LIB is not None:
         return _LIB
-    p = os.path.expanduser("~/.local/bin/libchromaprint.so.1")
-    if not os.path.exists(p):
-        raise RuntimeError(f"libchromaprint.so.1 not found at {p}")
-    _LIB = ctypes.CDLL(p, mode=ctypes.RTLD_GLOBAL)
-    _LIB.chromaprint_get_version.restype = ctypes.c_char_p
-    return _LIB
+    errors = []
+    for cand in (ctypes.util.find_library("chromaprint"),) + _LIB_CANDIDATES:
+        if not cand:
+            continue
+        try:
+            lib = ctypes.CDLL(cand, mode=ctypes.RTLD_GLOBAL)
+        except OSError as e:
+            errors.append(f"{cand}: {e}")
+            continue
+        _bind(lib)
+        _LIB = lib
+        return _LIB
+    raise RuntimeError("libchromaprint not found (" + "; ".join(errors[:3]) + ")")
+
+
+def _bind(lib) -> None:
+    lib.chromaprint_get_version.restype = ctypes.c_char_p
+    lib.chromaprint_new.argtypes = [ctypes.c_int]
+    lib.chromaprint_new.restype = ctypes.c_void_p
+    lib.chromaprint_free.argtypes = [ctypes.c_void_p]
+    lib.chromaprint_start.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
+    lib.chromaprint_start.restype = ctypes.c_int
+    lib.chromaprint_feed.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int]
+    lib.chromaprint_feed.restype = ctypes.c_int
+    lib.chromaprint_finish.argtypes = [ctypes.c_void_p]
+    lib.chromaprint_finish.restype = ctypes.c_int
+    lib.chromaprint_get_fingerprint.argtypes = [
+        ctypes.c_void_p, ctypes.POINTER(ctypes.c_char_p)
+    ]
+    lib.chromaprint_get_fingerprint.restype = ctypes.c_int
+    lib.chromaprint_dealloc.argtypes = [ctypes.c_void_p]
 
 
 @dataclass
@@ -51,37 +90,102 @@ class VerificationResult:
     file_duration: float = 0.0
 
 
-def _decode_to_pcm(path: Path) -> tuple[bytes, int, int, float]:
-    """Read an audio file as mono int16 PCM at 11025 Hz.
+# ---------------------------------------------------------------------------
+# Decoding + fingerprinting
+# ---------------------------------------------------------------------------
+
+def _ffmpeg() -> str:
+    for cand in ("ffmpeg", "/usr/bin/ffmpeg", "/usr/local/bin/ffmpeg",
+                 os.path.expanduser("~/.local/bin/ffmpeg")):
+        path = shutil.which(cand) if not os.path.isabs(cand) else cand
+        if path and os.path.exists(path):
+            return path
+    raise RuntimeError("ffmpeg not found")
+
+
+def _ffprobe_duration(path: Path) -> float:
+    try:
+        r = subprocess.run(
+            ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+             "-of", "csv=p=0", str(path)],
+            capture_output=True, text=True, timeout=30,
+        )
+        return float((r.stdout or "").strip() or 0.0)
+    except (ValueError, OSError, subprocess.SubprocessError):
+        return 0.0
+
+
+def _decode_to_pcm(path: Path, max_seconds: int = 120) -> tuple[bytes, int, int, float]:
+    """Decode a file to mono int16 PCM at 11025 Hz.
 
     Returns (pcm_bytes, sample_rate, channels, duration_seconds).
+    AcoustID only fingerprints the first 120 seconds; decoding more is
+    wasted work and produces a fingerprint the service rejects.
     """
-    import audioread
-    with audioread.audio_open(str(path)) as f:
-        sr, ch, dur = f.samplerate, f.channels, f.duration
-        raw = bytearray()
-        for block in f:
-            raw.extend(block)
-    pcm = np.frombuffer(bytes(raw), dtype=np.int16)
-    if ch > 1:
-        pcm = pcm.reshape(-1, ch).mean(axis=1).astype(np.int16)
-    if sr != 11025:
-        ratio = 11025 / sr
-        new_len = int(len(pcm) * ratio)
-        x_old = np.linspace(0, 1, len(pcm))
-        x_new = np.linspace(0, 1, new_len)
-        pcm = np.interp(x_new, x_old, pcm.astype(np.float32)).astype(np.int16)
-    return pcm.tobytes(), 11025, 1, dur
+    sr, ch = 11025, 1
+    proc = subprocess.run(
+        [_ffmpeg(), "-v", "error", "-i", str(path),
+         "-t", str(max_seconds),
+         "-ac", str(ch), "-ar", str(sr), "-f", "s16le", "-"],
+        capture_output=True, timeout=300,
+    )
+    if proc.returncode != 0 or not proc.stdout:
+        err = (proc.stderr or b"")[-200:].decode("utf-8", "replace")
+        raise RuntimeError(f"decode failed: {err}")
+    duration = _ffprobe_duration(path) or len(proc.stdout) / 2 / sr
+    return proc.stdout, sr, ch, duration
 
 
 def _fingerprint_pcm(pcm: bytes, sr: int, ch: int) -> str:
-    """Generate AcoustID fingerprint from raw PCM."""
-    import acoustid
-    chunk_size = sr * 2 * 2  # ~2 seconds at a time
-    def chunks():
-        for i in range(0, len(pcm), chunk_size):
-            yield pcm[i : i + chunk_size]
-    return acoustid.fingerprint(sr, ch, chunks(), maxlength=2 * 60 * 60)
+    """Chromaprint fingerprint of raw int16 PCM."""
+    lib = _load_lib()
+    # CHROMAPRINT_ALGORITHM_TEST2 (1) is what AcoustID expects; TEST1 (0)
+    # is rejected by the lookup service as an invalid fingerprint.
+    ctx = lib.chromaprint_new(1)
+    if not ctx:
+        raise RuntimeError("chromaprint_new failed")
+    try:
+        if lib.chromaprint_start(ctx, sr, ch) != 1:
+            raise RuntimeError("chromaprint_start failed")
+        buf = ctypes.create_string_buffer(pcm, len(pcm))
+        if lib.chromaprint_feed(ctx, buf, len(pcm) // 2) != 1:
+            raise RuntimeError("chromaprint_feed failed")
+        if lib.chromaprint_finish(ctx) != 1:
+            raise RuntimeError("chromaprint_finish failed")
+        out = ctypes.c_char_p()
+        if lib.chromaprint_get_fingerprint(ctx, ctypes.byref(out)) != 1 or not out.value:
+            raise RuntimeError("chromaprint_get_fingerprint failed")
+        fp = out.value.decode("ascii")
+        lib.chromaprint_dealloc(out)
+        return fp
+    finally:
+        lib.chromaprint_free(ctx)
+
+
+def _acoustid_lookup(api_key: str, fingerprint: str, duration: int) -> dict:
+    """POST a fingerprint to the AcoustID web service.
+
+    chromaprint_get_fingerprint() already returns the wire format
+    (base64 of the zlib-compressed data), so the string goes out as-is.
+    Compressing it again makes the service answer 400 "invalid
+    fingerprint".
+    """
+    import requests
+
+    r = requests.post(
+        ACOUSTID_LOOKUP,
+        data={
+            "format": "json",
+            "client": api_key,
+            "fingerprint": fingerprint,
+            "duration": str(duration),
+            "meta": "recordings releasegroups",
+        },
+        timeout=20,
+    )
+    if r.status_code != 200:
+        raise RuntimeError(f"HTTP {r.status_code}: {(r.text or '')[:200]}")
+    return r.json()
 
 
 def _parse_filename(path: Path) -> tuple[str, str]:
@@ -92,6 +196,44 @@ def _parse_filename(path: Path) -> tuple[str, str]:
         return a.strip(), t.strip()
     return path.parent.parent.name, stem
 
+
+_LIVE_RE = None
+
+
+def _live_re():
+    global _LIVE_RE
+    if _LIVE_RE is None:
+        import re
+        _LIVE_RE = re.compile(r"\blive\b|\bconcert\b|\bвживую\b|\bконцерт", re.I)
+    return _LIVE_RE
+
+
+def _releasegroup_titles(rec: dict) -> list[str]:
+    return [g.get("title") or "" for g in (rec.get("releasegroups") or [])]
+
+
+def _is_live_recording(rec: dict) -> bool:
+    """True when the matched MusicBrainz recording is a live performance.
+
+    Signals: the recording's disambiguation says "live", or every release
+    group it appears on is a live album. A recording that also appears on
+    a studio release is not treated as live (some live takes get reissued).
+    """
+    rx = _live_re()
+    if rx.search(rec.get("disambiguation") or ""):
+        return True
+    groups = [g for g in _releasegroup_titles(rec) if g]
+    return bool(groups) and all(rx.search(g) for g in groups)
+
+
+def _wants_live(title: str) -> bool:
+    """True when the requested title itself asks for a live version."""
+    return bool(_live_re().search(title or ""))
+
+
+# ---------------------------------------------------------------------------
+# Verification
+# ---------------------------------------------------------------------------
 
 def verify_file(
     path: Path,
@@ -122,34 +264,30 @@ def verify_file(
         fp = _fingerprint_pcm(pcm, sr, ch)
     except Exception as e:
         result.reason = f"fingerprint error: {e}"
-        result.decision = "unknown"
+        result.decision = "preview" if result.decision == "preview" else "unknown"
         return result
 
-    import acoustid
     try:
-        lookup = acoustid.lookup(
-            apikey=api_key, fingerprint=fp, duration=int(file_dur),
-            meta="recordings releasegroups",
-        )
+        lookup = _acoustid_lookup(api_key, fp, int(file_dur))
     except Exception as e:
         result.reason = f"lookup error: {e}"
-        result.decision = "unknown"
+        result.decision = "preview" if result.decision == "preview" else "unknown"
         return result
 
-    if "error" in lookup:
-        result.reason = f"API error: {lookup['error']}"
-        result.decision = "unknown"
+    if lookup.get("status") == "error" or "error" in lookup:
+        result.reason = f"API error: {lookup.get('error')}"
+        result.decision = "preview" if result.decision == "preview" else "unknown"
         return result
 
     results = lookup.get("results", [])
     if not results:
-        result.decision = "unknown"
-        result.reason = "no AcoustID match"
+        if result.decision != "preview":
+            result.decision = "unknown"
+            result.reason = "no AcoustID match"
         return result
 
     best = results[0]
     if isinstance(best, dict):
-        # Newer acoustid returns dicts with 'score' and 'recordings' etc.
         best_score = best.get("score", 0.0)
         rec = (best.get("recordings") or [{}])[0] or best
     else:
@@ -162,13 +300,37 @@ def verify_file(
     result.found_duration = rec.get("duration", 0)
     result.recording_id = rec.get("id", "")
 
-    # Score-match against expected
-    def norm(s):
-        return s.lower().replace("'", "").replace("'", "").replace(" ", "")
+    # A fingerprint can match the right song but the wrong *performance*:
+    # a live recording is a separate MusicBrainz recording, and AcoustID
+    # pins it to its live release groups. If everything we matched points
+    # at live releases while the request asks for the studio track, this
+    # is the wrong recording.
+    live_found = _is_live_recording(rec)
+    live_wanted = _wants_live(expected[1])
+    if live_found and not live_wanted:
+        result.matched = False
+        result.decision = "mismatch"
+        groups = ", ".join(_releasegroup_titles(rec)[:2]) or "live release"
+        result.reason = f"live recording ({groups})"
+        return result
+
+    # Score-match against expected. Titles compare exactly (after
+    # punctuation/feat-clause normalisation): "Magic" and "Magic (Live)"
+    # are different recordings, and a substring match would let a live
+    # version pass as the studio track.
+    import re as _re
+
+    def _key(s: str) -> str:
+        return "".join(ch for ch in (s or "").lower() if ch.isalnum())
+
+    def _title_key(s: str) -> str:
+        s = _re.sub(r"[\(\[][^\)\]]*\bfeat\b[^\)\]]*[\)\]]", " ", s or "", flags=_re.I)
+        return _key(s)
 
     exp_a, exp_t = expected
-    artist_ok = norm(exp_a) in norm(result.found_artist) or norm(result.found_artist) in norm(exp_a)
-    title_ok = norm(exp_t) in norm(result.found_title) or norm(result.found_title) in norm(exp_t)
+    ka, kf = _key(exp_a), _key(result.found_artist)
+    artist_ok = bool(ka) and (ka == kf or ka in kf or kf in ka)
+    title_ok = bool(_title_key(exp_t)) and _title_key(exp_t) == _title_key(result.found_title)
 
     if best_score >= min_score and artist_ok and title_ok:
         result.matched = True
@@ -184,6 +346,10 @@ def verify_file(
 
     return result
 
+
+# ---------------------------------------------------------------------------
+# CLI: verify a whole library
+# ---------------------------------------------------------------------------
 
 def _parse_args():
     import argparse
@@ -205,10 +371,9 @@ def main():
         print("ERROR: provide --api-key or set ACOUSTID_API_KEY env")
         return 1
 
-    # Pre-load chromaprint library
     _load_lib()
 
-    files = sorted(args.library.rglob("*.opus"))
+    files = sorted(args.library.rglob("*.opus")) + sorted(args.library.rglob("*.mp3"))
     if args.limit:
         files = files[: args.limit]
     print(f"verifying {len(files)} files...")
@@ -227,7 +392,6 @@ def main():
                 eta = (len(files) - i) / rate
                 print(f"  --- {i}/{len(files)}  {rate:.1f}/s  ETA {eta/60:.1f}m ---")
 
-    # Summary
     n_match = sum(1 for r in results if r.decision == "match")
     n_mis = sum(1 for r in results if r.decision == "mismatch")
     n_prev = sum(1 for r in results if r.decision == "preview")
@@ -249,8 +413,14 @@ def main():
         for r in targets:
             r.path.unlink()
             print(f"  ✗ {r.path.name}")
-        # Clean empty dirs
         for d in sorted(args.library.rglob("*"), reverse=True):
             if d.is_dir() and not any(d.iterdir()) and not d.name.startswith("."):
-                d.rmdir()
+                try:
+                    d.rmdir()
+                except OSError:
+                    pass
     return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

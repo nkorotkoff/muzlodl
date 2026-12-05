@@ -83,7 +83,7 @@ music-loader download examples/tracks.csv -o ./library
 music-loader download "https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M"
 
 # Custom source order
-music-loader download tracks.csv --sources yandex bandcamp youtube
+music-loader download tracks.csv --sources ytmusic youtube soundcloud archiveorg
 
 # Parallel downloads
 music-loader download tracks.csv -p 4
@@ -116,6 +116,34 @@ Led Zeppelin - Stairway to Heaven
 ```
 https://open.spotify.com/playlist/...
 ```
+
+### Spotify sync from your account (cookie)
+
+The web UI can keep Liked Songs and chosen playlists in sync without a
+developer app or Premium. It uses the `sp_dc` cookie of a signed-in Spotify
+web session (exchanged for a short-lived token via the web player's TOTP
+endpoint). Store the cookie on the server only:
+
+```bash
+install -d -m 700 ~/.config/music-spotify
+printf 'SPOTIFY_DC=%s\n' '<value>' > ~/.config/music-spotify/env
+chmod 600 ~/.config/music-spotify/env
+```
+
+```bash
+music-loader spotify check                    # account, liked/playlist counts
+music-loader spotify sources add liked
+music-loader spotify sources add https://open.spotify.com/playlist/<id>
+music-loader spotify sync --dry-run           # what would be downloaded
+music-loader spotify sync --limit 20          # enqueue up to 20 new tracks
+```
+
+In the web UI: Settings → **Spotify** — cookie status, interval (default 6h),
+per-run limit, sources, and a "Sync now" button. Only tracks missing from the
+library are queued; progress appears as a normal import session.
+
+Note: this is an unofficial read-only path (Spotify ToS). Keep the cookie
+private; logging out of Spotify invalidates it.
 
 ## Output layout
 

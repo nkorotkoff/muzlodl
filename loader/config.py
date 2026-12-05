@@ -17,8 +17,10 @@ class Config:
     # openverse 0 hits, bandcamp 403, dailymotion bad search scheme) are
     # removed from the default chain to keep doctor output and download
     # logs clean. Pass --sources explicitly to re-enable any of them.
+    # RU-blocked/anti-bot hosts (mp3party 451, lightaudio 498 JS challenge,
+    # sleymp3 redirect loop, zaycev dead) were removed from the codebase.
     enabled_sources: List[str] = field(default_factory=lambda: [
-        "youtube", "soundcloud", "lightaudio", "mp3party", "sleymp3", "zaycev", "archiveorg",
+        "ytmusic", "youtube", "soundcloud", "archiveorg", "dailymotion",
     ])
 
     # Metadata enrichers (run before source chain, no audio).

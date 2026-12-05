@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import logging
 import re
+import time
 from pathlib import Path
 from typing import Iterator, List, Optional
 
@@ -21,6 +22,23 @@ log = logging.getLogger(__name__)
 SEARCH_URL = "https://archive.org/advancedsearch.php"
 META_URL = "https://archive.org/metadata/{id}/files"
 DOWNLOAD_URL = "https://archive.org/download/{id}/{filename}"
+
+
+def _get(url: str, params: Optional[dict] = None, timeout: int = 15,
+         attempts: int = 2):
+    """GET with one retry: archive.org intermittently stalls for seconds."""
+    import requests
+
+    last: Exception | None = None
+    for attempt in range(max(1, attempts)):
+        try:
+            return requests.get(url, params=params, timeout=timeout)
+        except requests.RequestException as e:
+            last = e
+            if attempt + 1 < attempts:
+                time.sleep(0.8)
+    raise last  # type: ignore[misc]
+
 
 # Bitrate floor: anything below this is rejected as a "lo-fi" rip
 MIN_BITRATE_KBPS = 96
@@ -87,17 +105,20 @@ class ArchiveOrgSource(Source):
     def _search_items(self, artist: str, title: str, top_n: int = 5) -> List:
         """Query the advancedsearch and return [(doc, score), ...] sorted."""
         try:
-            import requests
             parts = [f'title:("{title}")']
             if artist:
                 parts.append(f'creator:("{artist}")')
             parts.append('mediatype:(audio)')
             q = " AND ".join(parts)
-            r = requests.get(
+            r = _get(
                 SEARCH_URL,
                 params={"q": q, "fl[]": ["identifier", "title", "creator", "year"],
                         "rows": top_n, "output": "json"},
-                timeout=15,
+                # Search runs interactively (UI search + every track in the
+                # pipeline): a stalled archive.org must not hold the caller
+                # for 30s. One short attempt, the next source can take over.
+                timeout=6,
+                attempts=1,
             )
             r.raise_for_status()
             docs = (r.json().get("response") or {}).get("docs") or []
@@ -124,8 +145,7 @@ class ArchiveOrgSource(Source):
         else:
             creator = str(raw_creator)
         try:
-            import requests
-            r = requests.get(META_URL.format(id=identifier), timeout=15)
+            r = _get(META_URL.format(id=identifier), timeout=10, attempts=1)
             r.raise_for_status()
             payload = r.json() or {}
             files = payload.get("result") if isinstance(payload, dict) else payload

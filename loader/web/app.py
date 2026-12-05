@@ -243,6 +243,7 @@ def create_app() -> Flask:
     from .routes_cloud import bp as cloud_bp
     from .routes_stats import bp as stats_bp
     from .routes_subsonic import bp as subsonic_bp
+    from .routes_spotify import bp as spotify_bp
 
     app.register_blueprint(library_bp, url_prefix=p or None)
     app.register_blueprint(download_bp, url_prefix=p or None)
@@ -251,6 +252,7 @@ def create_app() -> Flask:
     app.register_blueprint(cloud_bp, url_prefix=p or None)
     app.register_blueprint(stats_bp, url_prefix=p or None)
     app.register_blueprint(subsonic_bp, url_prefix=p or None)
+    app.register_blueprint(spotify_bp, url_prefix=p or None)
 
     # Auto-index existing files and log on first run
     auto_scan()
@@ -497,6 +499,7 @@ def _resume_interrupted_jobs() -> None:
 # Background threads (started once at import)
 from .core import cleanup_old_previews, library_watcher
 from .sync_queue import cloud_watcher
+from .spotify_watcher import spotify_watcher
 
 _thread = threading.Thread(target=cleanup_old_previews, daemon=True)
 _thread.start()
@@ -504,6 +507,8 @@ _sync_thread = threading.Thread(target=library_watcher, daemon=True)
 _sync_thread.start()
 _cloud_thread = threading.Thread(target=cloud_watcher, daemon=True)
 _cloud_thread.start()
+_spotify_thread = threading.Thread(target=spotify_watcher, daemon=True)
+_spotify_thread.start()
 # Resume jobs that were running before the previous server died.
 _resume_thread = threading.Thread(target=_resume_interrupted_jobs, daemon=True)
 _resume_thread.start()

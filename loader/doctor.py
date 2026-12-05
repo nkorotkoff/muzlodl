@@ -37,22 +37,35 @@ class SourceHealth:
         return "unreachable"
 
 
-def _timed(url: str, method: str = "GET", timeout: int = 8, **kw) -> tuple:
-    """Returns (status_code, latency_ms, exception_str_or_empty)."""
-    t0 = time.time()
-    try:
-        if method == "HEAD":
-            r = requests.head(url, timeout=timeout, allow_redirects=True,
-                              headers={"User-Agent": UA}, **kw)
-        else:
-            r = requests.get(url, timeout=timeout, stream=True,
-                             headers={"User-Agent": UA}, **kw)
-            r.close()
-        ms = int((time.time() - t0) * 1000)
-        return r.status_code, ms, ""
-    except Exception as e:
-        ms = int((time.time() - t0) * 1000)
-        return 0, ms, str(e)[:80]
+def _timed(url: str, method: str = "GET", timeout: int = 10,
+           attempts: int = 2, **kw) -> tuple:
+    """Returns (status_code, latency_ms, exception_str_or_empty).
+
+    Some hosts (archive.org, bandcamp/Cloudflare) stall on a single request
+    and answer fine on the next one. One timeout must not mark a source
+    dead, so a failed attempt is retried once before giving up.
+    """
+    last = (0, 0, "")
+    for attempt in range(max(1, attempts)):
+        t0 = time.time()
+        try:
+            if method == "HEAD":
+                r = requests.head(url, timeout=timeout, allow_redirects=True,
+                                  headers={"User-Agent": UA}, **kw)
+            else:
+                r = requests.get(url, timeout=timeout, stream=True,
+                                 headers={"User-Agent": UA}, **kw)
+                r.close()
+            ms = int((time.time() - t0) * 1000)
+            return r.status_code, ms, ""
+        except Exception as e:
+            ms = int((time.time() - t0) * 1000)
+            last = (0, ms, str(e)[:80])
+            if attempt + 1 < attempts:
+                log.debug("doctor: %s attempt %d failed (%s), retrying",
+                          url, attempt + 1, e)
+                time.sleep(0.8)
+    return last
 
 
 def test_archiveorg() -> SourceHealth:
@@ -73,7 +86,7 @@ def test_archiveorg() -> SourceHealth:
 def test_ytdlp_site(name: str, base_url: str) -> SourceHealth:
     """Test a yt-dlp based source by checking its main page."""
     h = SourceHealth(name=name)
-    code, ms, err = _timed(base_url, timeout=6)
+    code, ms, err = _timed(base_url, timeout=10)
     h.latency_ms = ms
     if code in (200, 301, 302):
         h.available = True
@@ -96,8 +109,43 @@ def test_bandcamp() -> SourceHealth:
     return test_ytdlp_site("bandcamp", "https://bandcamp.com/")
 
 
+def test_ytmusic() -> SourceHealth:
+    """Real search against YouTube Music's InnerTube endpoint."""
+    h = SourceHealth(name="ytmusic")
+    t0 = time.time()
+    try:
+        from .sources.ytmusic import YouTubeMusicSource
+
+        found = YouTubeMusicSource()._search("coldplay magic")
+        h.latency_ms = int((time.time() - t0) * 1000)
+        if found:
+            h.available = h.can_search = h.can_download = True
+            h.extras["note"] = "canonical song search, Art Tracks, downloads via yt-dlp"
+        else:
+            h.reason = "search returned no songs"
+    except Exception as e:
+        h.latency_ms = int((time.time() - t0) * 1000)
+        h.reason = f"search failed: {str(e)[:80]}"
+    return h
+
+
 def test_dailymotion() -> SourceHealth:
-    return test_ytdlp_site("dailymotion", "https://www.dailymotion.com/")
+    """Real search through the public Dailymotion API (yt-dlp has no search)."""
+    h = SourceHealth(name="dailymotion")
+    t0 = time.time()
+    try:
+        from .sources.ytdlp_extras import DailymotionSource
+
+        results = list(DailymotionSource().search_iter("coldplay", "magic"))
+        h.latency_ms = int((time.time() - t0) * 1000)
+        if results:
+            h.available = h.can_search = h.can_download = True
+        else:
+            h.reason = "search returned no videos"
+    except Exception as e:
+        h.latency_ms = int((time.time() - t0) * 1000)
+        h.reason = f"search failed: {str(e)[:80]}"
+    return h
 
 
 def test_itunes() -> SourceHealth:
@@ -114,74 +162,26 @@ def test_itunes() -> SourceHealth:
     return h
 
 
-def test_lightaudio() -> SourceHealth:
-    h = SourceHealth(name="lightaudio")
-    # LightAudio serves a JS-rendered search results page, but the
-    # /static/ endpoints work without JS too. Probe the search URL.
-    code, ms, err = _timed("https://web.ligaudio.ru/mp3/test")
-    h.latency_ms = ms
-    if code == 200:
-        h.available = True
-        h.can_search = True
-        h.can_download = True
-        h.extras["note"] = "direct MP3 links, Russian/CIS music, no ads"
-    else:
-        h.reason = f"HTTP {code} {err}"
-    return h
-
-
-def test_mp3party() -> SourceHealth:
-    h = SourceHealth(name="mp3party")
-    # Direct MP3 links in search HTML (dl2.mp3party.net/online/<id>.mp3).
-    # Probe the search page; downloadability is implied by the link format.
-    code, ms, err = _timed("https://mp3party.net/search?q=test")
-    h.latency_ms = ms
-    if code == 200:
-        h.available = True
-        h.can_search = True
-        h.can_download = True
-        h.extras["note"] = "direct MP3 links, Russian/CIS music"
-    else:
-        h.reason = f"HTTP {code} {err}"
-    return h
-
-
-def test_sleymp3() -> SourceHealth:
-    h = SourceHealth(name="sleymp3")
-    # /fsong is the server-rendered search page; audio-data="<id>" attrs
-    # are what the AJAX resolver (/vkparser) needs to hand out MP3 urls.
-    # Their presence means both search and download paths are live.
-    code, ms, err = _timed("https://sleymp3.ru/fsong?q=test")
-    h.latency_ms = ms
-    if code == 200:
-        h.available = True
-        h.can_search = True
-        h.can_download = True
-        h.extras["note"] = "AJAX-resolved MP3 links, Russian/CIS music"
-    else:
-        h.reason = f"HTTP {code} {err}"
-    return h
-
-
-# Map name -> test function (some need config).
-# Removed along with their registry builders (always fail, code deleted):
-#   audius    — JSON parse errors, hosts down
-#   openverse — 0 results, dead project
+# Removed along with their registry builders (dead sources, code deleted):
+#   lightaudio  — HTTP 498 JS anti-bot challenge
+#   mp3party    — HTTP 451 legal block (RU)
+#   sleymp3     — 308 redirect loop
+#   zaycev      — dead
+#   audius      — JSON parse errors, hosts down
+#   openverse   — 0 results, dead project
 #   wikicommons — HTTP 403 since 2024
-#   bilibili  — HTTP 412 Precondition Failed
+#   bilibili    — HTTP 412 Precondition Failed
 # Doctor and the recommended chain must never list sources that
 # `sources/registry.py` cannot build (the old state file recommended a
 # 10-source chain of which 4 were dead — a doctor/registry desync).
 TEST_FUNCTIONS = {
     "archiveorg": test_archiveorg,
+    "ytmusic": test_ytmusic,
     "youtube": test_youtube,
     "soundcloud": test_soundcloud,
     "bandcamp": test_bandcamp,
     "dailymotion": test_dailymotion,
     "itunes": test_itunes,
-    "lightaudio": test_lightaudio,
-    "mp3party": test_mp3party,
-    "sleymp3": test_sleymp3,
 }
 
 
@@ -214,9 +214,8 @@ def pick_default_chain(results: Dict[str, SourceHealth]) -> List[str]:
     # Only sources that still exist in sources/registry.py are listed —
     # a dead source here would get recommended despite having no builder.
     prefer_order = [
-        "archiveorg",
-        "youtube", "soundcloud", "bandcamp", "dailymotion",
-        "sleymp3",
+        "ytmusic", "youtube", "soundcloud", "archiveorg", "dailymotion",
+        "bandcamp",
     ]
 
     def sort_key(name: str) -> int:

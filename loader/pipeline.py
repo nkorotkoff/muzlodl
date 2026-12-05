@@ -812,9 +812,10 @@ class Pipeline:
     def _verify_pcm_dynamics(self, path: Path) -> tuple[bool, str]:
         """Cheap silence / flat-dynamics gate for unknown+tagless (Sonnet).
 
-        Re-uses the same PCM that verify_file decodes for AcoustID (audioread
-        → mono 11025 Hz int16) — no scipy. Gates: RMS silence, and per-second
-        RMS variance so a speech/ambient file of correct length but flat
+        Re-uses the same PCM that verify_file decodes for AcoustID (ffmpeg
+        → mono 11025 Hz int16) — no numpy required, so this works on a
+        minimal deployment. Gates: RMS silence, and per-second RMS
+        variance so a speech/ambient file of correct length but flat
         dynamics is rejected. Too-short files pass (not enough windows).
         """
         try:
@@ -826,23 +827,32 @@ class Pipeline:
         except Exception:
             return True, ""
         try:
-            import numpy as np
+            import array
+            import math
 
-            pcm = np.frombuffer(pcm_bytes, dtype=np.int16).astype(np.float64)
-            if pcm.size == 0:
+            pcm = array.array("h")
+            pcm.frombytes(pcm_bytes[: len(pcm_bytes) // 2 * 2])
+            n = len(pcm)
+            if n == 0:
                 return False, "silence (empty)"
-            rms = float(np.sqrt(np.mean(pcm * pcm)))
+            # Stride keeps the scan fast on multi-million-sample files
+            # without changing the measured level.
+            stride = 4
+            sample = pcm[::stride]
+            rms = math.sqrt(sum(v * v for v in sample) / len(sample))
             if rms < 200:  # int16 scale
                 return False, f"silence (rms {rms:.0f})"
             win = sr
-            windows = [pcm[i : i + win] for i in range(0, len(pcm) - win, win)]
-            if len(windows) < 5:
+            if n < 5 * win:
                 return True, "too_short_to_judge"
-            rms_windows = [float(np.sqrt(np.mean(w * w))) for w in windows]
-            mean = float(np.mean(rms_windows)) + 1e-6
-            variance_ratio = float(np.std(rms_windows) / mean)
-            if variance_ratio < 0.08:
-                return False, f"flat dynamics (var {variance_ratio:.3f})"
+            means = []
+            for i in range(0, n - win, win):
+                w = pcm[i:i + win:stride]
+                means.append(math.sqrt(sum(v * v for v in w) / len(w)))
+            mean = sum(means) / len(means) + 1e-6
+            variance = math.sqrt(sum((m - mean) ** 2 for m in means) / len(means))
+            if variance / mean < 0.08:
+                return False, f"flat dynamics (var {variance / mean:.3f})"
         except Exception:
             return True, ""
         return True, ""

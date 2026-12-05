@@ -596,6 +596,101 @@ def cmd_reset(args):
     return 0
 
 
+def cmd_spotify(args):
+    """Spotify sync commands (sp_dc cookie, no developer app needed)."""
+    _setup_logging(getattr(args, "verbose", False), getattr(args, "quiet", False))
+    from .web.db import init_db
+
+    init_db()
+    from .spotify import sync as sp_sync
+    from .spotify.client import (
+        SpotifyClient, SpotifyError, dc_cookie_path, load_dc_cookie, parse_source,
+    )
+
+    action = args.spotify_cmd
+
+    if action == "check":
+        cookie = load_dc_cookie()
+        if not cookie:
+            print(f"SPOTIFY_DC is not set. Put it in {dc_cookie_path()} "
+                  "as SPOTIFY_DC=<value> (chmod 600).")
+            return 1
+        try:
+            client = SpotifyClient(cookie)
+            me = client.me()
+            counts = client.counts()
+        except SpotifyError as e:
+            print(f"ERROR: {e}")
+            return 1
+        print(f"account:   {me['name']} (id {me['id']}, product {me['product'] or '?'})")
+        print(f"liked:     {counts['liked']} tracks")
+        print(f"playlists: {counts['playlists']}")
+        print("cookie works")
+        return 0
+
+    if action == "sync":
+        result = sp_sync.run_sync("cli", dry_run=args.dry_run, limit=args.limit)
+        if not result.get("ok"):
+            print(f"ERROR: {result.get('error')}")
+            return 1
+        for s in result["sources"]:
+            line = (f"[{s['source_id']}] {s['name']}: found={s['found']} "
+                    f"new={s['new']} enqueued={s['enqueued']}")
+            if s.get("error"):
+                line += f"  ERROR: {s['error']}"
+            if s.get("job_id"):
+                line += f"  job={s['job_id']}"
+            print(line)
+        rec = result.get("reconcile") or {}
+        print(f"reconciled: present={rec.get('present', 0)} failed={rec.get('failed', 0)}")
+        if args.dry_run:
+            print("(dry run: nothing downloaded)")
+        return 0
+
+    if action == "sources":
+        sub = args.sources_cmd
+        if sub == "list":
+            sources = sp_sync.get_sources()
+            if not sources:
+                print("no sources configured")
+                return 0
+            for s in sources:
+                c = sp_sync.source_counts(int(s["id"]))
+                print(f"[{s['id']}] {s['kind']}:{s['ext_id']}  {s['name'] or '-'}"
+                      f"  enabled={bool(s['enabled'])}  "
+                      f"items={c['total']} (new {c['new']}, enqueued {c['enqueued']}, "
+                      f"present {c['present']}, failed {c['failed']})"
+                      f"  last_sync={s['last_sync'] or '-'}"
+                      + (f"  error={s['last_error']}" if s["last_error"] else ""))
+            return 0
+        if sub == "add":
+            try:
+                kind, ext_id = parse_source(args.value)
+            except SpotifyError as e:
+                print(f"ERROR: {e}")
+                return 1
+            name = "Liked Songs" if kind == "liked" else ""
+            if kind == "playlist":
+                try:
+                    name = SpotifyClient(load_dc_cookie()).playlist_name(ext_id)
+                except SpotifyError as e:
+                    print(f"warning: could not fetch playlist name ({e})")
+            src = sp_sync.add_source(kind, ext_id, name or ext_id)
+            print(f"added [{src['id']}] {src['kind']}:{src['ext_id']} {src['name']}")
+            return 0
+        if sub == "rm":
+            ok = sp_sync.remove_source(int(args.id))
+            print("removed" if ok else "not found")
+            return 0 if ok else 1
+        if sub in ("enable", "disable"):
+            ok = sp_sync.set_enabled(int(args.id), sub == "enable")
+            print("updated" if ok else "not found")
+            return 0 if ok else 1
+        return 2
+
+    return 2
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="music-loader",
@@ -707,6 +802,35 @@ def build_parser() -> argparse.ArgumentParser:
     p_cst2 = sub.add_parser("cloud-test", help="test upload a single file")
     p_cst2.add_argument("file", help="local file to upload")
     p_cst2.set_defaults(func=cmd_cloud_test)
+
+    p_sp = sub.add_parser("spotify", help="Spotify sync via the sp_dc cookie")
+    sp_sub = p_sp.add_subparsers(dest="spotify_cmd", required=True)
+
+    p_spc = sp_sub.add_parser("check", help="validate the cookie and show the account")
+    p_spc.set_defaults(func=cmd_spotify)
+
+    p_sps = sp_sub.add_parser("sync", help="run a sync pass for all enabled sources")
+    p_sps.add_argument("--dry-run", action="store_true",
+                       help="report what would be downloaded, download nothing")
+    p_sps.add_argument("--limit", type=int, default=None,
+                       help="max new tracks per source this run")
+    p_sps.set_defaults(func=cmd_spotify)
+
+    p_spsrc = sp_sub.add_parser("sources", help="manage Spotify sources")
+    spsrc_sub = p_spsrc.add_subparsers(dest="sources_cmd", required=True)
+    spsrc_sub.add_parser("list", help="list configured sources").set_defaults(func=cmd_spotify)
+    p_add = spsrc_sub.add_parser("add", help="add a playlist URL/id or 'liked'")
+    p_add.add_argument("value")
+    p_add.set_defaults(func=cmd_spotify)
+    p_rm = spsrc_sub.add_parser("rm", help="remove a source by id")
+    p_rm.add_argument("id", type=int)
+    p_rm.set_defaults(func=cmd_spotify)
+    p_en = spsrc_sub.add_parser("enable", help="enable a source by id")
+    p_en.add_argument("id", type=int)
+    p_en.set_defaults(func=cmd_spotify)
+    p_dis = spsrc_sub.add_parser("disable", help="disable a source by id")
+    p_dis.add_argument("id", type=int)
+    p_dis.set_defaults(func=cmd_spotify)
 
     p_web = sub.add_parser("web", help="start browser-based UI")
     p_web.add_argument("--host", default="127.0.0.1", help="bind address")

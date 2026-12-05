@@ -14,8 +14,7 @@ DEFAULTS = {
     "quality": "128",
     "sources_auto": "true",
     "sources": json.dumps([
-        "youtube", "soundcloud", "lightaudio", "mp3party", "sleymp3", "zaycev",
-        "archiveorg",
+        "ytmusic", "youtube", "soundcloud", "archiveorg", "dailymotion",
     ]),
     "max_path_len": "0",
     "enrich": "true",
@@ -25,6 +24,10 @@ DEFAULTS = {
     "acoustid_api_key": "",
     "acoustid_verify": "false",
     "acoustid_min_score": "0.5",
+    "spotify_interval_hours": "6",
+    "spotify_autosync": "on",
+    "spotify_max_new_per_run": "50",
+    "spotify_account": "",
 }
 
 

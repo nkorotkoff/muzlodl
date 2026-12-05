@@ -95,6 +95,30 @@ def init_db() -> None:
                 position   INTEGER NOT NULL DEFAULT 0,
                 updated_at TEXT NOT NULL DEFAULT ''
             );
+
+            CREATE TABLE IF NOT EXISTS spotify_sources (
+                id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                kind       TEXT NOT NULL,
+                ext_id     TEXT NOT NULL,
+                name       TEXT NOT NULL DEFAULT '',
+                enabled    INTEGER NOT NULL DEFAULT 1,
+                last_sync  TEXT NOT NULL DEFAULT '',
+                last_error TEXT NOT NULL DEFAULT '',
+                UNIQUE(kind, ext_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS spotify_items (
+                source_id  INTEGER NOT NULL,
+                track_key  TEXT NOT NULL,
+                spotify_id TEXT NOT NULL DEFAULT '',
+                artist     TEXT NOT NULL DEFAULT '',
+                title      TEXT NOT NULL DEFAULT '',
+                album      TEXT NOT NULL DEFAULT '',
+                status     TEXT NOT NULL DEFAULT 'new',
+                first_seen TEXT NOT NULL DEFAULT '',
+                last_seen  TEXT NOT NULL DEFAULT '',
+                PRIMARY KEY (source_id, track_key)
+            );
         """)
 
         # Schema version check

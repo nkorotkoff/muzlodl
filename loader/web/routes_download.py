@@ -113,30 +113,53 @@ def api_download():
     if not tracks:
         return jsonify({"error": "no tracks parsed"}), 400
 
-    # The CSV itself contains repeated artist+title rows; each duplicate
-    # costs a full pipeline pass (enrich + 6 searches + downloads). Keep
-    # the first occurrence only.
+    source_desc = data.get("content", "").strip()[:60]
+    job_id, session_id, total = start_download_job(
+        tracks, options, source_type=source_type, source_desc=source_desc
+    )
+    return jsonify({"job_id": job_id, "session_id": session_id, "total": total})
+
+
+def start_download_job(
+    tracks: list[dict],
+    options: dict | None = None,
+    *,
+    source_type: str = "text",
+    source_desc: str = "",
+    tmp_file: str = "",
+) -> tuple[str, int, int]:
+    """Create an import session + download job and start it in the background.
+
+    Shared by the HTTP API and the Spotify watcher. Returns
+    (job_id, session_id, track_count).
+    """
+    options = options or {}
+    job_id = str(uuid.uuid4())[:8]
+
+    # Repeated artist+title rows would each cost a full pipeline pass
+    # (enrich + sources + download). Keep the first occurrence only.
     seen = set()
     uniq = []
     for t in tracks:
-        key = (t["artist"].lower().strip(), t["title"].lower().strip())
+        key = (t.get("artist", "").lower().strip(), t.get("title", "").lower().strip())
         if key in seen:
             continue
         seen.add(key)
         uniq.append(t)
     if len(uniq) != len(tracks):
         log.info("dedup: %d -> %d tracks", len(tracks), len(uniq))
-        tracks = uniq
+    tracks = uniq
+    if not tracks:
+        raise ValueError("no tracks to enqueue")
 
     total = len(tracks)
-    source_desc = data.get("content", "").strip()[:60] or f"{total} tracks"
+    source_desc = source_desc or f"{total} tracks"
     session_id = db.create_session(
         source=f"{source_type}: {source_desc}",
         source_name=options.get("name", ""),
         total=total,
     )
 
-    # Add placeholder records
     for t in tracks:
         db.add_track(
             session_id=session_id,
@@ -146,7 +169,6 @@ def api_download():
             status="pending",
         )
 
-    # Build config overrides
     overrides = {
         "parallel": int(options.get("parallel", 4)),
         "quality": options.get("quality", "128"),
@@ -156,7 +178,6 @@ def api_download():
     if options.get("sources"):
         overrides["enabled_sources"] = options["sources"]
     else:
-        # Resolve from settings: auto (default) uses canonical chain
         _settings = db.get_all_settings()
         _auto = _settings.get("sources_auto", "true") == "true"
         if _auto:
@@ -171,13 +192,12 @@ def api_download():
             except Exception:
                 pass
 
-    tmp_file = locals().get("tmp", None)
     job = {
         "id": job_id,
         "type": "download",
         "title": options.get("name") or "Download",
         "session_id": session_id,
-        "tmp_file": tmp_file.name if tmp_file else "",
+        "tmp_file": tmp_file,
         "tracks": tracks,
         "overrides": overrides,
         "cancelled": False,
@@ -192,13 +212,12 @@ def api_download():
     # Persist so the job survives a server restart (resumed on boot).
     db.create_job(job_id, session_id, job["title"], overrides)
 
-    # Start in background thread
     from .app import _run_download
     t = threading.Thread(target=_run_download, args=(job_id,), daemon=True)
     t.start()
     job["thread"] = t
 
-    return jsonify({"job_id": job_id, "session_id": session_id, "total": total})
+    return job_id, session_id, total
 
 
 @bp.route("/api/jobs")
